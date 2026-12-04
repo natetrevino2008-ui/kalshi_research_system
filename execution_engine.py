@@ -386,4 +386,948 @@ class TradeLedger:
             elif status in ("won", "lost", "settled"):
                 realized_pnl += _dec(row.get("pnl"))
 
-        equity =
+        equity = config.PAPER_BANKROLL + realized_pnl
+        cash = max(equity - open_exposure, me.ZERO)
+        source = "kalshi" if mode == "live" else "paper"
+        return AccountState(
+            equity=equity,
+            cash=cash,
+            exposure=open_exposure,
+            tickers=tickers,
+            groups=groups,
+            source=source,
+        )
+
+    def stats(self, mode: str | None = None) -> dict[str, Any]:
+        rows = self.rows(mode)
+        wins = 0
+        settled = 0
+        open_count = 0
+        pnl_total = me.ZERO
+        staked_settled = me.ZERO
+        open_stake = me.ZERO
+
+        for row in rows:
+            status = (row.get("status") or "").lower()
+            stake = _dec(row.get("stake"))
+            if status in ("open", "resting"):
+                open_count += 1
+                open_stake += stake
+            elif status in ("won", "lost", "settled"):
+                settled += 1
+                staked_settled += stake
+                row_pnl = _dec(row.get("pnl"))
+                pnl_total += row_pnl
+                if row_pnl > 0 or status == "won":
+                    wins += 1
+
+        win_rate = (Decimal(wins) / Decimal(settled)) if settled > 0 else None
+        roi = (pnl_total / staked_settled) if staked_settled > 0 else None
+        return {
+            "wins": wins,
+            "settled": settled,
+            "open": open_count,
+            "pnl": pnl_total,
+            "staked": staked_settled,
+            "open_stake": open_stake,
+            "win_rate": win_rate,
+            "roi": roi,
+        }
+
+
+# Backwards-compatible alias used in unit tests
+PaperLedger = TradeLedger
+
+
+@dataclass(frozen=True)
+class OrderPlan:
+    ticker: str
+    event_ticker: str
+    side: str
+    price: Decimal
+    contracts: int
+    route: str
+    fee_total: Decimal
+    total_cost: Decimal
+    net_edge: Decimal
+    fair_side: Decimal
+    market_type: str = "moneyline"
+    label: str = ""
+    client_order_id: str = ""
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    series: str = ""
+    _group: str = ""
+
+    @property
+    def group(self) -> str:
+        if self._group:
+            return self._group
+        if self.event_ticker:
+            return self.event_ticker
+        return event_from_ticker(self.ticker) if "-" in self.ticker else self.ticker
+
+
+@dataclass(frozen=True)
+class Pick:
+    plan: OrderPlan
+    rec: dict[str, Any]
+    run_id: str = ""
+    spec: MarketSpec | None = None
+
+
+@dataclass(frozen=True)
+class LiveOrderOutcome:
+    ok: bool
+    message: str
+    order_id: str = ""
+    response: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class SettleReport:
+    checked: int = 0
+    settled: int = 0
+    updated: int = 0
+    canceled: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+class RiskManager:
+    """Enforces daily drawdown circuit breakers and pre-trade position/exposure caps."""
+
+    def __init__(
+        self,
+        state_path: Path | None = None,
+        now_fn: Callable[[], datetime] | None = None,
+    ):
+        self.path = Path(state_path or config.RISK_STATE_PATH)
+        self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self.last_status: dict[str, Any] | None = None
+
+    def _load(self) -> dict[str, Any]:
+        if not self.path.exists() or self.path.stat().st_size == 0:
+            return {}
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _save(self, state: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(state, indent=2, default=_json_default), encoding="utf-8")
+
+    def reset_source(self, source: str) -> None:
+        state = self._load()
+        if source in state:
+            del state[source]
+            self._save(state)
+        if self.last_status and self.last_status.get("source") == source:
+            self.last_status = None
+
+    def check_halt(self, account: AccountState) -> bool:
+        """Sticky daily drawdown check; resets automatically on a new DAY_TZ calendar day."""
+        now = self._now_fn()
+        day_key = now.astimezone(config.DAY_TZ).date().isoformat()
+        state = self._load()
+        entry = state.get(account.source)
+
+        if not isinstance(entry, dict) or entry.get("day") != day_key:
+            start_equity = account.equity
+            halted = False
+        else:
+            start_equity = _dec(entry.get("start_equity"), account.equity)
+            halted = bool(entry.get("halted", False))
+
+        dd = me.drawdown_fraction(start_equity, account.equity)
+        breached = me.daily_drawdown_breached(start_equity, account.equity)
+        halted = halted or breached
+
+        state[account.source] = {
+            "day": day_key,
+            "start_equity": str(start_equity),
+            "halted": halted,
+            "updated_at": now.isoformat(),
+        }
+        self._save(state)
+
+        self.last_status = {
+            "day": day_key,
+            "source": account.source,
+            "start_equity": start_equity,
+            "current_equity": account.equity,
+            "drawdown": dd if dd is not None else me.ZERO,
+            "halted": halted,
+        }
+        return halted
+
+    def pre_trade_check(self, plan: OrderPlan, account: AccountState) -> tuple[Decision | None, str]:
+        if account.has_exposure(plan.ticker, plan.group):
+            return Decision.SKIP_DUPLICATE, f"Duplicate exposure on {plan.ticker} ({plan.group})."
+        if account.game_positions(game_code_of(plan.ticker)) >= config.MAX_POSITIONS_PER_GAME:
+            return Decision.SKIP_RISK, f"Max positions per game ({config.MAX_POSITIONS_PER_GAME}) reached."
+        if plan.total_cost > config.MAX_BET_FRACTION * account.equity:
+            return Decision.SKIP_RISK, f"Stake ${plan.total_cost:.2f} exceeds {config.MAX_BET_FRACTION:.0%} bankroll cap."
+        if plan.total_cost > config.MAX_BET_DOLLARS:
+            return Decision.SKIP_RISK, f"Stake ${plan.total_cost:.2f} exceeds ${config.MAX_BET_DOLLARS:.2f} single-bet cap."
+        if plan.total_cost > account.cash:
+            return Decision.SKIP_RISK, f"Insufficient cash (${account.cash:.2f} available vs ${plan.total_cost:.2f})."
+        if account.exposure + plan.total_cost > config.MAX_TOTAL_EXPOSURE_FRACTION * account.equity:
+            return Decision.SKIP_RISK, f"Total exposure cap ({config.MAX_TOTAL_EXPOSURE_FRACTION:.0%}) exceeded."
+        return None, ""
+
+
+# =============================================================================
+# ExecutionEngine (proposal stage)
+# =============================================================================
+class ExecutionEngine:
+    def __init__(
+        self,
+        kalshi,
+        journal: TradeJournal,
+        risk: RiskManager,
+        ledger: TradeLedger | None = None,
+    ):
+        self.kalshi = kalshi
+        self.journal = journal
+        self.risk = risk
+        self.ledger = ledger
+        self.counts: Counter[str] = Counter()
+        self.picks: list[Pick] = []
+        self.book_calls: int = 0
+
+    def _log(self, decision: Decision, reason: str, rec: dict[str, Any]) -> None:
+        self.counts[decision.value] += 1
+        self.journal.log(decision, reason, rec)
+
+    def log_unresolved(self, unresolved: Iterable[tuple[dict, str]]) -> None:
+        for raw, why in unresolved:
+            self._log(
+                Decision.SKIP_NO_MATCH,
+                f"Unparsed Kalshi market: {why}",
+                {
+                    "kalshi_ticker": raw.get("ticker", ""),
+                    "kalshi_event_ticker": raw.get("event_ticker", ""),
+                    "market_label": raw.get("title", ""),
+                },
+            )
+
+    def log_unmatched_odds(self, event: OddsEvent, snapshot: OddsSnapshot) -> None:
+        now = datetime.now(timezone.utc)
+        self._log(
+            Decision.SKIP_NO_MATCH,
+            "No matching Kalshi game found for Odds API event",
+            {
+                "event_id": event.event_id,
+                "market_label": f"{event.away_team} @ {event.home_team}",
+                "commence_time": event.commence_time,
+                "odds_age_seconds": round(snapshot.age_seconds(now), 2),
+            },
+        )
+
+    def log_unmatched_kalshi(self, game_label: str) -> None:
+        self._log(
+            Decision.SKIP_NO_MATCH,
+            "No matching Odds API event found for Kalshi game",
+            {"market_label": game_label},
+        )
+
+    @staticmethod
+    def _match_quote_prices(spec: MarketSpec, quote) -> tuple[Decimal, Decimal] | None:
+        sels = quote.selections
+        if spec.yes_key in sels and spec.no_key in sels:
+            return sels[spec.yes_key], sels[spec.no_key]
+        if spec.category == "prop":
+            yes_candidates = [
+                k.subject for k in sels
+                if k.market == spec.odds_market and k.side == spec.yes_key.side and k.line == spec.yes_key.line
+            ]
+            matched_player = me.resolve_player(spec.yes_key.subject, yes_candidates)
+            if matched_player:
+                yk = me.SelectionKey(spec.odds_market, matched_player, spec.yes_key.side, spec.yes_key.line)
+                nk = me.SelectionKey(spec.odds_market, matched_player, spec.no_key.side, spec.no_key.line)
+                if yk in sels and nk in sels:
+                    return sels[yk], sels[nk]
+        return None
+
+    def _base_rec(self, game: MatchedGame, spec: MarketSpec, now: datetime, snapshot: OddsSnapshot, account: AccountState) -> dict[str, Any]:
+        event = game.odds_event
+        minutes_to_tip = round((event.commence_time - now).total_seconds() / 60.0, 2)
+        team_yes = ""
+        if spec.category == "moneyline":
+            if spec.yes_key.subject == event.home_code:
+                team_yes = event.home_team
+            elif spec.yes_key.subject == event.away_code:
+                team_yes = event.away_team
+        return {
+            "market_type": spec.category,
+            "market_label": game.label,
+            "pick_label": spec.yes_label,
+            "line": spec.line,
+            "event_id": event.event_id,
+            "kalshi_event_ticker": spec.event_ticker,
+            "kalshi_ticker": spec.ticker,
+            "team_yes": team_yes,
+            "commence_time": event.commence_time,
+            "minutes_to_tipoff": minutes_to_tip,
+            "odds_age_seconds": round(snapshot.age_seconds(now), 2),
+            "bankroll": account.equity,
+            "cash": account.cash,
+        }
+
+    def process_all(self, games: list[MatchedGame], snapshot: OddsSnapshot, account: AccountState) -> None:
+        halted = self.risk.check_halt(account)
+        now = datetime.now(timezone.utc)
+
+        if halted:
+            for game in games:
+                for spec in game.specs:
+                    self._log(
+                        Decision.HALT_DRAWDOWN,
+                        "Daily drawdown limit reached; trading halted for the day.",
+                        self._base_rec(game, spec, now, snapshot, account),
+                    )
+            return
+
+        for game in games:
+            self._process_game(game, snapshot, account, now)
+
+    def _process_game(self, game: MatchedGame, snapshot: OddsSnapshot, account: AccountState, now: datetime) -> None:
+        event = game.odds_event
+        minutes_to_tip = (event.commence_time - now).total_seconds() / 60.0
+
+        if config.SKIP_LIVE_GAMES and minutes_to_tip < config.MIN_MINUTES_BEFORE_TIPOFF:
+            for spec in game.specs:
+                self._log(
+                    Decision.SKIP_LIVE,
+                    f"Game starts in {minutes_to_tip:.1f} min (< {config.MIN_MINUTES_BEFORE_TIPOFF} min cutoff).",
+                    self._base_rec(game, spec, now, snapshot, account),
+                )
+            return
+
+        if snapshot.age_seconds(now) > config.MAX_ODDS_AGE_SECONDS:
+            for spec in game.specs:
+                self._log(
+                    Decision.SKIP_STALE,
+                    f"Odds snapshot is {snapshot.age_seconds(now):.1f}s old (> {config.MAX_ODDS_AGE_SECONDS}s).",
+                    self._base_rec(game, spec, now, snapshot, account),
+                )
+            return
+
+        if not event.quotes:
+            for spec in game.specs:
+                self._log(
+                    Decision.SKIP_NO_ODDS,
+                    "No sportsbook quotes returned for event.",
+                    self._base_rec(game, spec, now, snapshot, account),
+                )
+            return
+
+        fresh_quotes, stale_quotes = event.fresh_quotes(now, config.MAX_BOOK_UPDATE_AGE_SECONDS)
+        unmatched_ladder_specs: dict[str, list[MarketSpec]] = defaultdict(list)
+
+        for spec in game.specs:
+            rec = self._base_rec(game, spec, now, snapshot, account)
+            fresh_pairs: list[tuple[str, dict[str, Decimal]]] = []
+            for q in fresh_quotes:
+                if q.market != spec.odds_market:
+                    continue
+                pair = self._match_quote_prices(spec, q)
+                if pair is not None:
+                    fresh_pairs.append((q.book_key, {"yes": pair[0], "no": pair[1]}))
+
+            if not fresh_pairs:
+                stale_has_line = any(
+                    q.market == spec.odds_market and self._match_quote_prices(spec, q) is not None
+                    for q in stale_quotes
+                )
+                if stale_has_line:
+                    self._log(Decision.SKIP_CONSENSUS, "All sportsbook quotes on this line are stale.", rec)
+                elif spec.category in ("spread", "total", "prop"):
+                    unmatched_ladder_specs[spec.category].append(spec)
+                else:
+                    self._log(Decision.SKIP_NO_MATCH, "No sportsbook quote matching this exact line.", rec)
+                continue
+
+            cat_cfg = config.CATEGORIES[spec.category]
+            consensus = me.build_consensus(fresh_pairs, ("yes", "no"))
+            if consensus is None or len(consensus.books_used) < cat_cfg.min_books:
+                got = len(consensus.books_used) if consensus is not None else 0
+                self._log(
+                    Decision.SKIP_CONSENSUS,
+                    f"Need >= {cat_cfg.min_books} fresh books on exact line; got {got}.",
+                    rec,
+                )
+                continue
+            if cat_cfg.require_sharp and not consensus.sharp_books_used:
+                self._log(
+                    Decision.SKIP_CONSENSUS,
+                    "No fresh sharp book quoting this exact line.",
+                    {**rec, "books_used": consensus.books_used},
+                )
+                continue
+
+            rec["fair_prob_yes_team"] = consensus.probs["yes"]
+            rec["books_used"] = consensus.books_used
+            rec["sharp_books"] = consensus.sharp_books_used
+            rec["sharp_weight_share"] = consensus.sharp_weight_share
+            rec["consensus_dispersion"] = consensus.dispersion
+
+            if account.has_exposure(spec.ticker, spec.group):
+                self._log(Decision.SKIP_DUPLICATE, "Already holding position or resting order on ticker/group.", rec)
+                continue
+
+            fee_schedule = self.kalshi.get_fee_schedule(spec.series)
+            min_edge_req = config.MIN_NET_EDGE + cat_cfg.edge_buffer
+
+            # Prescreen using listing top-of-book quotes before spending an orderbook API call
+            if (
+                spec.yes_bid is not None
+                and spec.no_bid is not None
+                and spec.yes_bid + spec.no_bid <= me.ONE
+            ):
+                pre_sides = me.price_sides(consensus.probs["yes"], spec.yes_bid, spec.no_bid, fee_schedule)
+                best_pre = max(
+                    max(
+                        s["maker_edge"],
+                        s["taker_edge"] if config.ALLOW_TAKER_ORDERS else Decimal("-1"),
+                    )
+                    for s in pre_sides
+                )
+                if best_pre < min_edge_req - config.PRESCREEN_SLACK:
+                    self._log(Decision.PASS, f"Prescreen edge {best_pre:.4f} below threshold.", rec)
+                    continue
+
+            if self.book_calls >= config.MAX_ORDERBOOK_CALLS_PER_SCAN:
+                self._log(Decision.SKIP_BUDGET, "Order-book call budget exhausted for this scan.", rec)
+                continue
+
+            self.book_calls += 1
+            book = self.kalshi.get_orderbook(spec.ticker)
+            if (
+                book.best_yes_bid is None
+                or book.best_no_bid is None
+                or book.spread is None
+                or book.spread < me.ZERO
+            ):
+                self._log(Decision.SKIP_NO_BOOK, "Empty, one-sided, locked, or crossed order book.", rec)
+                continue
+
+            yes_ask = book.best_ask("yes")
+            no_ask = book.best_ask("no")
+            rec.update({
+                "yes_bid": book.best_yes_bid,
+                "yes_ask": yes_ask,
+                "no_bid": book.best_no_bid,
+                "no_ask": no_ask,
+                "spread": book.spread,
+            })
+
+            if book.spread > cat_cfg.max_spread:
+                self._log(
+                    Decision.SKIP_SPREAD,
+                    f"Spread {book.spread:.2f} exceeds max {cat_cfg.max_spread:.2f}.",
+                    rec,
+                )
+                continue
+
+            sided = me.price_sides(consensus.probs["yes"], book.best_yes_bid, book.best_no_bid, fee_schedule)
+            qualifying: list[tuple[Decimal, str, str, Decimal, Decimal]] = []
+            best_any: tuple[Decimal, str, str, Decimal, Decimal] | None = None
+
+            for info in sided:
+                s = info["side"]
+                fair_s = info["fair"]
+                if info["maker_viable"]:
+                    cand_m = (info["maker_edge"], s, "maker", info["maker_price"], fair_s)
+                    if best_any is None or cand_m[0] > best_any[0]:
+                        best_any = cand_m
+                    if info["maker_edge"] >= min_edge_req:
+                        qualifying.append(cand_m)
+                if config.ALLOW_TAKER_ORDERS:
+                    cand_t = (info["taker_edge"], s, "taker", info["ask"], fair_s)
+                    if best_any is None or cand_t[0] > best_any[0]:
+                        best_any = cand_t
+                    if info["taker_edge"] >= max(min_edge_req, config.TAKER_OVERRIDE_MIN_EDGE):
+                        qualifying.append(cand_t)
+
+            if not qualifying:
+                if best_any is not None:
+                    b_edge, b_side, b_route, b_price, b_fair = best_any
+                    rec.update({
+                        "side": b_side,
+                        "route": b_route,
+                        "order_price": b_price,
+                        "fair_prob_side": b_fair,
+                        "net_edge": b_edge,
+                        "pick_label": spec.yes_label if b_side == "yes" else spec.no_label,
+                    })
+                self._log(Decision.PASS, "Net edge below minimum threshold.", rec)
+                continue
+
+            qualifying.sort(key=lambda item: item[0], reverse=True)
+            est_edge, side, route, order_price, fair_side = qualifying[0]
+            pick_label = spec.yes_label if side == "yes" else spec.no_label
+            ask_depth = book.ask_depth(side)
+            rec.update({
+                "side": side,
+                "route": route,
+                "order_price": order_price,
+                "fair_prob_side": fair_side,
+                "net_edge": est_edge,
+                "pick_label": pick_label,
+                "ask_depth": ask_depth,
+            })
+
+            if ask_depth < config.MIN_ASK_DEPTH_CONTRACTS:
+                self._log(
+                    Decision.SKIP_LIQUIDITY,
+                    f"Ask depth {ask_depth} below minimum {config.MIN_ASK_DEPTH_CONTRACTS}.",
+                    rec,
+                )
+                continue
+
+            exposure_room = me.compute_exposure_room(account.equity, account.exposure)
+            sizing = me.size_order(
+                fair_prob=fair_side,
+                price=order_price,
+                role=route,
+                schedule=fee_schedule,
+                equity=account.equity,
+                cash_available=account.cash,
+                exposure_room=exposure_room,
+            )
+            if sizing.contracts <= 0:
+                self._log(Decision.SKIP_RISK, f"Order sized to 0 contracts ({sizing.binding_cap}).", rec)
+                continue
+
+            if route == "taker" and ask_depth < Decimal(sizing.contracts) * config.DEPTH_COVERAGE_MULTIPLE:
+                self._log(
+                    Decision.SKIP_LIQUIDITY,
+                    f"Ask depth {ask_depth} insufficient for {sizing.contracts} taker contracts.",
+                    rec,
+                )
+                continue
+
+            if sizing.net_edge_exact < min_edge_req:
+                rec["net_edge"] = sizing.net_edge_exact
+                self._log(
+                    Decision.PASS,
+                    f"Exact edge {sizing.net_edge_exact:.4f} below {min_edge_req:.4f} after fee rounding.",
+                    rec,
+                )
+                continue
+
+            client_order_id = uuid.uuid4().hex
+            plan = OrderPlan(
+                ticker=spec.ticker,
+                event_ticker=spec.event_ticker,
+                side=side,
+                price=order_price,
+                contracts=sizing.contracts,
+                route=route,
+                fee_total=sizing.fee,
+                total_cost=sizing.total_cost,
+                net_edge=sizing.net_edge_exact,
+                fair_side=fair_side,
+                market_type=spec.category,
+                label=pick_label,
+                client_order_id=client_order_id,
+                created_at=now,
+                series=spec.series,
+                _group=spec.group,
+            )
+
+            rec.update({
+                "contracts": sizing.contracts,
+                "stake": sizing.total_cost,
+                "fee_total": sizing.fee,
+                "fee_per_contract": (sizing.fee / Decimal(sizing.contracts)),
+                "net_edge": sizing.net_edge_exact,
+                "kelly_full": sizing.kelly_full,
+                "kelly_applied": sizing.kelly_applied,
+                "binding_cap": sizing.binding_cap,
+                "client_order_id": client_order_id,
+            })
+
+            skip_dec, skip_why = self.risk.pre_trade_check(plan, account)
+            if skip_dec is not None:
+                self._log(skip_dec, skip_why, rec)
+                continue
+
+            dry_run = getattr(config, "DRY_RUN", True)
+            if account.source == "kalshi" and not dry_run:
+                if not config.live_trading_armed():
+                    self._log(
+                        Decision.SKIP_RISK,
+                        f"Live trading is not armed ({config.LIVE_ARM_ENV_VAR}).",
+                        rec,
+                    )
+                    continue
+                resp = self.kalshi.place_order(
+                    ticker=plan.ticker,
+                    side=plan.side,
+                    count=plan.contracts,
+                    price=plan.price,
+                    client_order_id=plan.client_order_id,
+                    post_only=(plan.route == "maker"),
+                    fill_or_kill=(plan.route == "taker"),
+                )
+                order_id = (resp.get("order") or {}).get("order_id") or resp.get("order_id") or ""
+                rec["order_id"] = order_id
+                rec["api_status"] = "submitted"
+                rec["api_response"] = resp
+                account.register(plan)
+                self._log(Decision.BUY, "Live order placed.", rec)
+                self.picks.append(Pick(plan=plan, rec=dict(rec), run_id=self.journal.run_id, spec=spec))
+            else:
+                rec["api_status"] = "simulated" if account.source == "paper" else "proposed"
+                account.register(plan)
+                self._log(Decision.BUY, "Qualifying +EV pick identified.", rec)
+                self.picks.append(Pick(plan=plan, rec=dict(rec), run_id=self.journal.run_id, spec=spec))
+
+        for category, skipped_specs in unmatched_ladder_specs.items():
+            self._log(
+                Decision.SKIP_NO_MATCH,
+                f"Skipped {len(skipped_specs)} {category} ladder line(s) not quoted by sportsbooks.",
+                {
+                    "market_type": category,
+                    "market_label": game.label,
+                    "event_id": event.event_id,
+                    "kalshi_event_ticker": skipped_specs[0].event_ticker,
+                    "commence_time": event.commence_time,
+                },
+            )
+
+
+# =============================================================================
+# Stage 2: Execution & Settlement
+# =============================================================================
+def execute_paper(
+    pick: Pick,
+    *,
+    ledger: TradeLedger,
+    risk: RiskManager,
+    journal: TradeJournal | None = None,
+    mode: str = "paper",
+) -> tuple[bool, str]:
+    """Record a simulated fill in the TradeLedger after re-checking risk limits."""
+    now = datetime.now(timezone.utc)
+    account = ledger.account(now, mode)
+    if risk.check_halt(account):
+        return False, "Daily drawdown limit reached; trading halted for the day."
+
+    plan = pick.plan
+    dec, why = risk.pre_trade_check(plan, account)
+    if dec is not None:
+        return False, why
+
+    ledger.append({
+        "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "ticker": plan.ticker,
+        "market_type": plan.market_type,
+        "side": plan.side,
+        "price": plan.price,
+        "contracts": plan.contracts,
+        "devigged_prob": plan.fair_side,
+        "edge_pct": plan.net_edge * Decimal("100"),
+        "stake": plan.total_cost,
+        "pnl": "",
+        "filled": plan.contracts,
+        "mode": mode,
+        "status": "open",
+        "label": plan.label,
+        "route": plan.route,
+        "fee": plan.fee_total,
+        "payout": "",
+        "result": "",
+        "settled_at": "",
+        "order_id": "",
+        "client_order_id": plan.client_order_id,
+        "group": plan.group,
+    })
+
+    if journal is not None:
+        journal.log(
+            Decision.BUY,
+            "Paper trade recorded in ledger.",
+            {
+                **pick.rec,
+                "mode": mode,
+                "api_status": "paper_filled",
+                "bankroll": account.equity,
+                "cash": account.cash - plan.total_cost,
+            },
+        )
+    return True, "Paper trade recorded."
+
+
+def place_live_order(
+    pick: Pick,
+    *,
+    kalshi: KalshiClient,
+    journal: TradeJournal,
+    risk: RiskManager,
+    ledger: TradeLedger,
+    confirmed: bool = False,
+) -> LiveOrderOutcome:
+    """Re-price against a fresh order book, verify risk checks, and send a REAL Kalshi order."""
+    if not confirmed:
+        return LiveOrderOutcome(False, "Order was not confirmed.")
+
+    now = datetime.now(timezone.utc)
+    plan = pick.plan
+    age = (now - plan.created_at).total_seconds()
+    if age > config.LIVE_PLAN_MAX_AGE_SECONDS:
+        return LiveOrderOutcome(
+            False,
+            f"Pick is {age:.0f}s old (limit {config.LIVE_PLAN_MAX_AGE_SECONDS}s). Please rescan first.",
+        )
+
+    try:
+        account = build_live_account(kalshi)
+    except Exception as exc:
+        return LiveOrderOutcome(False, f"Could not load live Kalshi account: {exc}")
+
+    if risk.check_halt(account):
+        return LiveOrderOutcome(False, "Daily drawdown limit reached; live trading is halted.")
+
+    series = plan.series or plan.ticker.split("-")[0]
+    cat_cfg = config.CATEGORIES.get(plan.market_type, config.CATEGORIES["moneyline"])
+    min_edge_req = config.MIN_NET_EDGE + cat_cfg.edge_buffer
+
+    try:
+        book = kalshi.get_orderbook(plan.ticker)
+        schedule = kalshi.get_fee_schedule(series)
+    except Exception as exc:
+        return LiveOrderOutcome(False, f"Could not refresh Kalshi order book: {exc}")
+
+    if (
+        book.best_yes_bid is None
+        or book.best_no_bid is None
+        or book.spread is None
+        or book.spread < me.ZERO
+    ):
+        return LiveOrderOutcome(False, "Fresh order book is empty, one-sided, or crossed.")
+    if book.spread > cat_cfg.max_spread:
+        return LiveOrderOutcome(False, f"Fresh spread (${book.spread:.2f}) is wider than ${cat_cfg.max_spread:.2f}.")
+
+    fair_yes = plan.fair_side if plan.side == "yes" else (me.ONE - plan.fair_side)
+    sided = me.price_sides(fair_yes, book.best_yes_bid, book.best_no_bid, schedule)
+    side_info = next(s for s in sided if s["side"] == plan.side)
+
+    if plan.route == "maker":
+        if not side_info["maker_viable"]:
+            return LiveOrderOutcome(False, "No non-crossing maker price available on the fresh book.")
+        fresh_price = side_info["maker_price"]
+        fresh_edge = side_info["maker_edge"]
+    else:
+        fresh_price = side_info["ask"]
+        fresh_edge = side_info["taker_edge"]
+
+    if fresh_edge < min_edge_req:
+        return LiveOrderOutcome(False, f"Fresh net edge ({fresh_edge:.2%}) fell below minimum ({min_edge_req:.2%}).")
+
+    ask_depth = book.ask_depth(plan.side)
+    if ask_depth < config.MIN_ASK_DEPTH_CONTRACTS:
+        return LiveOrderOutcome(False, f"Fresh ask depth ({ask_depth}) is below minimum ({config.MIN_ASK_DEPTH_CONTRACTS}).")
+
+    exposure_room = me.compute_exposure_room(account.equity, account.exposure)
+    sizing = me.size_order(
+        fair_prob=plan.fair_side,
+        price=fresh_price,
+        role=plan.route,
+        schedule=schedule,
+        equity=account.equity,
+        cash_available=account.cash,
+        exposure_room=exposure_room,
+    )
+    if sizing.contracts <= 0:
+        return LiveOrderOutcome(False, f"Fresh sizing returned 0 contracts ({sizing.binding_cap}).")
+    if sizing.net_edge_exact < min_edge_req:
+        return LiveOrderOutcome(False, f"Exact edge after fee rounding ({sizing.net_edge_exact:.2%}) is below threshold.")
+
+    fresh_plan = replace(
+        plan,
+        price=fresh_price,
+        contracts=sizing.contracts,
+        fee_total=sizing.fee,
+        total_cost=sizing.total_cost,
+        net_edge=sizing.net_edge_exact,
+    )
+    dec, why = risk.pre_trade_check(fresh_plan, account)
+    if dec is not None:
+        return LiveOrderOutcome(False, why)
+
+    try:
+        resp = kalshi.place_order(
+            ticker=fresh_plan.ticker,
+            side=fresh_plan.side,
+            count=fresh_plan.contracts,
+            price=fresh_plan.price,
+            client_order_id=fresh_plan.client_order_id,
+            post_only=(fresh_plan.route == "maker"),
+            fill_or_kill=(fresh_plan.route == "taker"),
+        )
+    except Exception as exc:
+        journal.log(
+            Decision.ERROR,
+            f"Live order placement failed: {exc}",
+            {**pick.rec, "client_order_id": fresh_plan.client_order_id, "api_status": "error"},
+        )
+        return LiveOrderOutcome(False, f"Kalshi rejected order: {exc}")
+
+    order_obj = resp.get("order") or {}
+    order_id = str(order_obj.get("order_id") or resp.get("order_id") or "")
+
+    ledger.append({
+        "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "ticker": fresh_plan.ticker,
+        "market_type": fresh_plan.market_type,
+        "side": fresh_plan.side,
+        "price": fresh_plan.price,
+        "contracts": fresh_plan.contracts,
+        "devigged_prob": fresh_plan.fair_side,
+        "edge_pct": fresh_plan.net_edge * Decimal("100"),
+        "stake": fresh_plan.total_cost,
+        "pnl": "",
+        "filled": fresh_plan.contracts,
+        "mode": "live",
+        "status": "open",
+        "label": fresh_plan.label,
+        "route": fresh_plan.route,
+        "fee": fresh_plan.fee_total,
+        "payout": "",
+        "result": "",
+        "settled_at": "",
+        "order_id": order_id,
+        "client_order_id": fresh_plan.client_order_id,
+        "group": fresh_plan.group,
+    })
+
+    journal.log(
+        Decision.BUY,
+        "Live order placed on Kalshi.",
+        {
+            **pick.rec,
+            "order_price": fresh_plan.price,
+            "contracts": fresh_plan.contracts,
+            "stake": fresh_plan.total_cost,
+            "fee_total": fresh_plan.fee_total,
+            "net_edge": fresh_plan.net_edge,
+            "order_id": order_id,
+            "client_order_id": fresh_plan.client_order_id,
+            "api_status": "submitted",
+            "api_response": resp,
+        },
+    )
+    return LiveOrderOutcome(
+        True,
+        f"Live order placed ({fresh_plan.contracts} {fresh_plan.side.upper()} @ ${fresh_plan.price:.2f}).",
+        order_id=order_id,
+        response=resp,
+    )
+
+
+def settle_trades(
+    ledger: TradeLedger,
+    kalshi: KalshiClient | None,
+    *,
+    modes: Iterable[str] = ("paper",),
+    simulate: bool = False,
+) -> SettleReport:
+    """Check open trades in `ledger` against Kalshi (or simulate in demo mode) and book P&L."""
+    target_modes = set(modes)
+    report = SettleReport()
+    all_rows = ledger._read_all()
+    if not all_rows:
+        return report
+
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    changed = False
+
+    for row in all_rows:
+        if row.get("mode") not in target_modes:
+            continue
+        if (row.get("status") or "").lower() not in ("open", "resting"):
+            continue
+
+        report.checked += 1
+        ticker = row.get("ticker") or ""
+        side = (row.get("side") or "yes").lower()
+        contracts = _dec(row.get("contracts"))
+        filled = _dec(row.get("filled"), contracts)
+        stake = _dec(row.get("stake"))
+
+        if simulate or kalshi is None:
+            prob = float(_dec(row.get("devigged_prob"), Decimal("0.5")))
+            won = random.random() < prob
+            res = side if won else ("no" if side == "yes" else "yes")
+            payout = me.settle_payout(side, res, filled)
+            pnl = me.settled_pnl(side, res, filled, stake)
+            row["status"] = "won" if pnl > 0 else "lost"
+            row["result"] = res
+            row["payout"] = str(payout)
+            row["pnl"] = str(pnl)
+            row["settled_at"] = now_str
+            report.settled += 1
+            changed = True
+            continue
+
+        # Check live order fill status if order_id is present
+        order_id = row.get("order_id") or ""
+        if row.get("mode") == "live" and order_id and getattr(kalshi, "has_credentials", False):
+            try:
+                raw_order = kalshi.get_order(order_id)
+                summary = summarize_order(raw_order)
+                if summary.status == "canceled" and summary.filled <= 0:
+                    row["status"] = "canceled"
+                    row["filled"] = "0"
+                    row["pnl"] = "0"
+                    row["settled_at"] = now_str
+                    report.canceled += 1
+                    changed = True
+                    continue
+                if summary.filled != filled and summary.filled > 0:
+                    filled = summary.filled
+                    row["filled"] = str(filled)
+                    stake = summary.cost + summary.fees
+                    row["stake"] = str(stake)
+                    report.updated += 1
+                    changed = True
+            except Exception as exc:
+                report.errors.append(f"Order {order_id}: {exc}")
+
+        try:
+            market = kalshi.get_market(ticker)
+        except Exception as exc:
+            report.errors.append(f"{ticker}: {exc}")
+            continue
+
+        res = settlement_result(market)
+        if res is None:
+            continue
+
+        if res == "void":
+            row["status"] = "void"
+            row["result"] = "void"
+            row["payout"] = str(stake)
+            row["pnl"] = "0"
+            row["settled_at"] = now_str
+            report.canceled += 1
+            changed = True
+            continue
+
+        if me.is_final_result(res):
+            payout = me.settle_payout(side, res, filled)
+            pnl = me.settled_pnl(side, res, filled, stake)
+            row["status"] = "won" if pnl > 0 else "lost"
+            row["result"] = res
+            row["payout"] = str(payout)
+            row["pnl"] = str(pnl)
+            row["settled_at"] = now_str
+            report.settled += 1
+            changed = True
+
+    if changed:
+        ledger._write_all(all_rows)
+    return report
